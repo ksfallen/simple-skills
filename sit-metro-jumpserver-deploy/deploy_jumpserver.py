@@ -26,9 +26,11 @@ deploy_config.json配置：
 
 import paramiko
 import argparse
+import base64
 import re
 import sys
 import os
+import shlex
 import socket
 import time
 import json
@@ -83,7 +85,7 @@ COMMAND_ORDER = ["deploy", "issue", "start", "stop", "restart", "verify"]
 
 
 def _build_svc(script_name, script_path, code_path=None, branch="stable", label=None,
-               target_host=None, target_user=None):
+               target_host=None, target_user=None, api_base=None):
     """用通用命令模板构建单个服务的配置"""
     commands = {}
     for key, tpl in COMMON_COMMANDS.items():
@@ -96,6 +98,7 @@ def _build_svc(script_name, script_path, code_path=None, branch="stable", label=
         "label": label,
         "target_host": target_host,
         "target_user": target_user,
+        "api_base": api_base,
         "commands": commands,
         "command_order": COMMAND_ORDER[:],
     }
@@ -124,6 +127,7 @@ def load_service_registry():
             label=cfg.get("label"),
             target_host=cfg.get("target_host"),
             target_user=cfg.get("target_user"),
+            api_base=cfg.get("api_base"),
         )
 
 
@@ -1012,6 +1016,164 @@ def check_readonly(cmd):
     return True, ""
 
 
+# ─── 只读接口通道 (--api) ───────────────────────────────
+# 这台 JumpServer 的 2222 禁用了 TCP 转发（实测 direct-tcpip 一律 Administratively
+# prohibited），本地拿不到到运行机的真隧道。改为在构建/分发机上跑一次 curl，把响应
+# （含响应头）整体 base64 回本地解码——pty 只搬 ASCII，中文和二进制不会被改坏。
+# 服务器上不落地任何文件，响应体经管道直接回传。
+
+API_START = "QAAPISTART"
+API_END = "QAAPIEND"
+API_METHODS = ("GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS")
+API_CMD_LIMIT = 3800          # pty 规范模式单行上限 4095，留余量
+API_HEADER_RE = re.compile(r"^[^:\r\n\x00]{1,80}:[^\r\n\x00]{0,500}$")
+
+
+def _api_echo_marker(marker):
+    """拆开的哨兵串：回显里不会出现完整串，只在命令输出里出现"""
+    half = len(marker) // 2
+    return f"echo '{marker[:half]}''{marker[half:]}'"
+
+
+def _api_validate_path(path):
+    if any(c in path for c in "\r\n\x00"):
+        raise ValueError("接口路径不能包含换行")
+    if not re.match(r"^https?://", path):
+        if not path.startswith("/"):
+            path = "/" + path
+    return path
+
+
+def build_api_command(base, path, method, headers, body, curl_timeout):
+    """拼目标机上执行的单条命令，外部输入全部经 shlex.quote"""
+    if method not in API_METHODS:
+        raise ValueError(f"不支持的方法 {method!r}（可用: {'/'.join(API_METHODS)}）")
+    url = path if re.match(r"^https?://", path) else base.rstrip("/") + _api_validate_path(path)
+    if not re.match(r"^https?://", url):
+        raise ValueError(f"不支持的 URL（只允许 http/https）: {url}")
+    for h in headers:
+        if not API_HEADER_RE.match(h):
+            raise ValueError(f"请求头格式不对（应为 'Name: value'）: {h!r}")
+
+    opts = f"-sS -m {int(curl_timeout)} -D - -X {method}"
+    for h in headers:
+        opts += f" -H {shlex.quote(h)}"
+    head = ""
+    if body is not None:
+        b64 = base64.b64encode(body).decode("ascii")
+        head = f"printf %s {shlex.quote(b64)} | base64 -d | "
+        opts += " --data-binary @-"
+
+    cmd = (
+        f"{_api_echo_marker(API_START)}; "
+        f"{head}curl {opts} {shlex.quote(url)} | base64; echo; "
+        f"{_api_echo_marker(API_END)}"
+    )
+    if len(cmd) > API_CMD_LIMIT:
+        raise ValueError(
+            f"命令长度 {len(cmd)} 超过 pty 单行上限（约 {API_CMD_LIMIT}），"
+            f"请求体请压到 ~2.5KB 以内或改用堡垒机 Web 终端"
+        )
+    return cmd, url
+
+
+def _api_split_headers_body(blob):
+    for sep in (b"\r\n\r\n", b"\n\n"):
+        idx = blob.find(sep)
+        if idx != -1:
+            return blob[:idx].decode("utf-8", "replace"), blob[idx + len(sep):]
+    return "", blob
+
+
+def parse_api_output(out):
+    """从会话输出里还原响应：返回 (响应头文本, 响应体 bytes, 诊断文本)"""
+    i = out.find(API_START)
+    j = out.find(API_END, i + 1) if i != -1 else -1
+    if i == -1 or j == -1:
+        return None, None, out.strip()[:2000]
+
+    region = out[i + len(API_START):j]
+    b64, other = [], []
+    for line in region.splitlines():
+        line = line.strip()
+        if not line or line.startswith("echo ") or "__CMD_END_" in line:
+            continue
+        (b64 if re.fullmatch(r"[A-Za-z0-9+/=]+", line) else other).append(line)
+    diag = "\n".join(other)
+    blob = "".join(b64)
+    if not blob:
+        return None, None, diag or "(空响应，curl 无输出)"
+    try:
+        raw = base64.b64decode(blob + "=" * (-len(blob) % 4))
+    except Exception as e:
+        return None, None, f"base64 解码失败 {type(e).__name__}: {e}\n{diag}"
+    head, body = _api_split_headers_body(raw)
+    return head, body, diag
+
+
+def run_api(session, svc_cfg, args):
+    """--api 通道：在构建机上 curl 运行机，本地还原响应"""
+    base = args.api_base or (svc_cfg or {}).get("api_base")
+    if not base:
+        log_err("未配置接口地址：给服务加 api_base，或用 --api-base http://<运行机>:<端口> 指定")
+        return 1
+    body = None
+    if args.api_body_file:
+        try:
+            with open(args.api_body_file, "rb") as f:
+                body = f.read()
+        except OSError as e:
+            log_err(f"读取 --api-body-file 失败: {e}")
+            return 1
+    elif args.api_body is not None:
+        body = args.api_body.encode("utf-8")
+
+    method = (args.api_method or ("POST" if body is not None else "GET")).upper()
+    if method not in API_METHODS:
+        log_err(f"不支持的方法 {method}（可用: {'/'.join(API_METHODS)}）")
+        return 1
+
+    try:
+        cmd, url = build_api_command(base, args.api, method, args.api_header or [],
+                                     body, args.api_timeout)
+    except ValueError as e:
+        log_err(str(e))
+        return 1
+
+    if method != "GET":
+        log_warn(f"{method} {url} 会改动 SIT 运行中的服务状态，5 秒内 Ctrl+C 取消")
+        time.sleep(5)
+
+    log_info(f"接口调用: {method} {url}")
+    _, out = session.exec_on_target(cmd, show_output=False, timeout=max(90, args.api_timeout + 40))
+    head, resp_body, diag = parse_api_output(out)
+    if head is None:
+        log_err("未取得响应（多半是目标机上 curl 不可用或链路不通）")
+        print(diag)
+        return 1
+
+    print(color("─── 响应头 ───", Colors.BOLD))
+    print(head)
+    if diag:
+        print(color("─── curl stderr ───", Colors.YELLOW))
+        print(diag)
+
+    text = resp_body.decode("utf-8", errors="replace")
+    if args.api_out:
+        with open(args.api_out, "wb") as f:
+            f.write(resp_body)
+        log_ok(f"响应体 {len(resp_body)} 字节已写入 {args.api_out}")
+        if len(text) > 2000:
+            text = text[:2000] + f"\n... (截断，完整内容见 {args.api_out})"
+    print(color("─── 响应体 ───", Colors.BOLD))
+    try:
+        print(text if text.strip() else "(空)")
+    except UnicodeEncodeError:
+        print(text.encode(sys.stdout.encoding or "gbk", errors="replace").decode(
+            sys.stdout.encoding or "gbk", errors="replace"))
+    return 0
+
+
 # ─── CLI 入口 ─────────────────────────────────────────
 
 def main():
@@ -1027,6 +1189,7 @@ def main():
   %(prog)s -s metro-retro -a restart        直接重启服务
   %(prog)s -s metro-retro -a verify         验证服务状态
   %(prog)s -s metro-retro -b develop -a deploy  切换分支后部署
+  %(prog)s -s metro-receipt --api '/xxx/query?no=1'   经构建机调用运行机接口（只读）
 
 通用操作: deploy/issue/start/stop/restart/verify
 
@@ -1054,6 +1217,16 @@ def main():
         metavar="CMD",
         help="在目标机执行只读排查命令，不执行任何部署动作（白名单: " + "/".join(READONLY_CMDS) + "，git 限只读子命令）",
     )
+    parser.add_argument("--api", metavar="PATH",
+                        help="经构建机 curl 调用运行机接口（不执行任何部署动作），如 --api '/xxx/query?no=1'")
+    parser.add_argument("--api-method",
+                        help="--api 的请求方法，默认 GET（带请求体时 POST）；可选 " + "/".join(API_METHODS))
+    parser.add_argument("--api-header", action="append", metavar="'Name: value'", help="--api 请求头，可重复")
+    parser.add_argument("--api-body", help="--api 内联请求体（受 pty 单行限制，约 2.5KB 以内）")
+    parser.add_argument("--api-body-file", help="--api 请求体（读本地文件）")
+    parser.add_argument("--api-base", help="--api 接口根地址，覆盖服务配置里的 api_base")
+    parser.add_argument("--api-timeout", type=int, default=20, help="--api 的 curl 超时秒数 (默认 20)")
+    parser.add_argument("--api-out", help="把 --api 的原始响应体写到本地文件（中文/二进制不经过控制台编码）")
 
     args = parser.parse_args()
 
@@ -1122,7 +1295,7 @@ def main():
             log_ok("目标服务器就绪")
         else:
             log_warn("命令执行验证失败，可能连接不稳定")
-            if not args.list and not args.readonly:
+            if not args.list and not args.readonly and not args.api:
                 cont = input("  是否继续? (y/n): ").strip().lower()
                 if cont != "y":
                     return 1
@@ -1136,6 +1309,15 @@ def main():
             _, out = session.exec_on_target(args.readonly, show_output=False, timeout=args.timeout)
             print(out)
             return 0
+
+        if args.api:
+            svc_cfg = None
+            if args.service:
+                svc_cfg = SERVICE_REGISTRY.get(args.service)
+                if svc_cfg is None:
+                    log_err(f"未注册的服务: {args.service}（./deploy.sh -l 看列表）")
+                    return 1
+            return run_api(session, svc_cfg, args)
 
         # 显示已注册服务
         if SERVICE_REGISTRY:

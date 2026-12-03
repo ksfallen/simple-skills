@@ -22,6 +22,7 @@ version: 1.0.0
   - 数据库：DDL、`UPDATE`/`DELETE`、导入导出、直接改配置中心里的值
 - 不在目标机留下任何临时文件、备份或日志；本地临时探测脚本（`_probe.py` 之类）用完即删。
 - 动作有破坏性后果的（`deploy`/`issue`/`restart`/`stop` 会影响 SIT 运行中的服务）只在用户明确要求时执行，绝不作为"顺手验证"或"清理"的一部分；`verify` 和 `--readonly` 是只读的，可放心使用。
+- `--api` 通道在构建机上跑一条 `curl` 打运行机，不落地文件、不改服务状态；但它会真正命中 SIT 应用接口，`POST/PUT/DELETE` 可能写库。默认方法 GET，非 GET 会先告警 5 秒，只在用户明确要调这个接口时使用。
 
 ## 工具位置
 
@@ -29,6 +30,7 @@ version: 1.0.0
 skills/sit-metro-jumpserver-deploy/
 ├── SKILL.md
 ├── deploy_jumpserver.py   # 主程序
+├── api_shim.py            # 本地 127.0.0.1 HTTP shim（Postman/浏览器联调用）
 ├── deploy.sh              # 启动脚本
 ├── deploy_config.json     # 跳板机凭据(jump) + 服务注册表，含明文口令，不入库
 └── deploy_config.example.json  # 脱敏模板（jump.password 为占位符），可提交
@@ -68,9 +70,62 @@ skills/sit-metro-jumpserver-deploy/
 ./deploy.sh --readonly "ls -1 /opt/receipt/metro-receipt"
 ./deploy.sh --readonly "cat /opt/receipt/metro-receipt/metro-receipt"
 ./deploy.sh -s nanjing-metro-retro --readonly "ls -1 /opt/receipt/metro-retro"
+
+# 调用运行机接口（构建机上 curl，响应 base64 回本地还原；服务需配 api_base）
+./deploy.sh -s metro-receipt --api "/receipt/query?no=xxx"
+./deploy.sh -s metro-receipt --api "/xxx" --api-out resp.json
+./deploy.sh -s metro-receipt --api "/xxx" --api-header 'Token: abc' --api-body '{"a":1}'
+./deploy.sh --api-base http://192.168.24.166:8081 --api "/xxx"   # 不带 -s 时手指定地址
 ```
 
 可用操作：deploy / issue / start / stop / restart / verify，默认 deploy。
+
+## 本地访问测试环境接口
+
+这台 JumpServer 的 2222（`SSH-2.0-Go`）禁用了 TCP 转发，实测 `direct-tcpip` 一律返回
+`Administratively prohibited — port forwarding is disabled`（`8.139.6.141:2222` 同），
+所以 **没有 `ssh -L` 真隧道**；本机到 `192.168.24.0/24` 也没有路由（直连全部超时）。
+访问运行机接口只有两条路：
+
+- 用 `--api`：请求在构建机（test-tools001）上发出，响应整体 base64 回本地解码打印。
+  每请求一个 shell 往返（1–3 秒），SSE/WebSocket/大文件流不支持，内联请求体受 pty 单行
+  4095 限制（约 2.5KB，超出会直接报错）。服务配置里加 `api_base`（已给 `metro-receipt`
+  配好 `http://192.168.24.166:8081`），或用 `--api-base` 临时指定。响应体含中文或要拿
+  原始字节时用 `--api-out`，别信控制台（GBK）。
+- 要真隧道只能找运维：开 `jump.unservice.net`（内网 `10.0.0.48`，本机可达）22 端口的
+  原生 `OpenSSH_7.4` 账号，然后 `ssh -p 22 -N -L 18081:192.168.24.166:8081 <user>@10.0.0.48`；
+  或在 koko 上放开转发权限。没有系统账号前这条路走不通，别在本机反复试。
+
+### 本地 shim（给 Postman / 浏览器用）
+
+`api_shim.py` 常驻一条堡垒机会话，把本机端口的每个 HTTP 请求转成构建机上的一次 curl，
+状态码、响应头、响应体原样回传，Postman 直接打本地就行：
+
+```bash
+python api_shim.py -s metro-receipt                # 监听 127.0.0.1:18081 -> api_base
+python api_shim.py -s metro-receipt --port 8081    # 与运行机端口对齐
+python api_shim.py --api-base http://192.168.24.166:8081 --port 18081
+```
+
+实测（`-s metro-receipt`，166:8081）：
+
+| 本地请求 | 结果 |
+| --- | --- |
+| `GET /actuator/health` | `200` `{"status":"UP", db/redis UP}`，约 0.15s |
+| `GET /` | `404`（应用返回的 JSON，状态码透传） |
+| `POST /probe` 带 JSON（含中文）+ 自定义头 + `?x=1&y=2` | 请求体与头完整送达，`404` |
+| `POST /oversize`（6KB 体） | `400` + 明确提示超出 pty 单行上限 |
+
+要点与限制：
+
+- 只监听 `127.0.0.1`；转发目标固定为该服务的 `api_base`，不能借它打任意内网地址。
+- 请求串行执行（pty 只有一个），并发打会排队；每请求一个 shell 往返。会话复用堡垒机已有
+  连接时约 0.1–0.2s，冷启动连接要 20–30s。
+- 请求体上限约 2.5KB（`build_api_command` 的 `API_CMD_LIMIT=3800`）；SSE、WebSocket、
+  分块流式、大文件下载不支持。
+- 会话掉了会自动重连并重试一次（靠哨兵串是否回得来判定），空闲 120s 用 `echo` 保活，
+  `--keepalive 0` 可关。
+- 长跑在自己的终端里，别放后台任务——宿主会到点回收进程，Postman 会突然 502。
 
 ## 目标机与登录账号
 

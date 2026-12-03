@@ -32,7 +32,8 @@
       "script_path": "/opt/receipt/metro-receipt",
       "code_path": "/opt/receipt/metro-receipt/code/metro-receipt",
       "branch": "stable",
-      "label": "收单"
+      "label": "收单",
+      "api_base": "http://<运行机IP>:8081"
     },
     "metro-pay": {
       "script_name": "pay",
