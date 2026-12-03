@@ -143,6 +143,7 @@ project   ecard
 logstore  citytsm-base   # 网关等：topic=citytsm-tcapp-gateway
           citytsm-oper   # 权益/运营类：topic=equities-core、equities-bm
           citytsm-qrcode # 乘车码及大批业务服务：topic=<服务名>
+          test           # 项目管理 citytsm-pm：topic=citytsm-pm（名字像测试库，实为生产）
 ```
 
 ```bash
@@ -158,10 +159,39 @@ python query_aliyun_log.py --env prod --endpoint cn-hangzhou-finance.log.aliyunc
 > `ecard` 项目下有 40 个 logstore，按业务域拆分（base/oper/pay/qrcode/new-receipt/…），
 > **服务日志不在固定 logstore 里**，找不到 topic 时要逐个 logstore 列 topic。
 
+### 项目管理 citytsm-pm（生产）
+
+```
+env       prod
+endpoint  cn-hangzhou-finance.log.aliyuncs.com
+project   ecard
+logstore  test
+topic     citytsm-pm     # 采集路径 /opt/logs/citytsm-pm/<yyyyMMdd>/citytsm-pm.log
+```
+
+```bash
+# 按 traceId 拉一次请求的全链路（MyBatis SQL 以 DEBUG 落在这里）
+python query_aliyun_log.py --env prod --endpoint cn-hangzhou-finance.log.aliyuncs.com \
+  -p ecard -l test --topic citytsm-pm -q "<traceId>" --from=-2h -n 100
+
+# 控制台同款查询：* and <traceId> and __topic__: citytsm-pm
+python query_aliyun_log.py --env prod --endpoint cn-hangzhou-finance.log.aliyuncs.com \
+  -p ecard -l test -q "* and <traceId> and __topic__: citytsm-pm" --from=-2h
+
+# 当天日志文件按日期分目录，跨天回查用绝对时间更准
+python query_aliyun_log.py --env prod --endpoint cn-hangzhou-finance.log.aliyuncs.com \
+  -p ecard -l test --topic citytsm-pm -q "<traceId>" \
+  --from="2026-11-19 00:00:00" --to="2026-11-19 23:59:59" -n 200
+```
+
+> `test` 这个 logstore 上 `--list-topics` 只会返回 `null`（`__topic__` 没建可用于列举的索引），
+> **列不出 `citytsm-pm` 不等于该 topic 不存在**，按上面的定位直接查即可。
+
 ## 排查技巧
 
 1. 不知道日志落在哪：先 `--list-projects`，再 `--list-logstores <project>`，最后 `--list-topics --from=-7d`。
 2. 拿不到 topic 但确实有数据：该 logstore 可能没给 `__topic__` 建索引，直接按关键词 `-q` 查即可。
+   `--list-topics` 返回 `null` 或空也属此类（如 `ecard/test` 的 `citytsm-pm`），**不能据此判定 topic 不存在**。
 3. 返回 0 条先检查时间范围与索引（未开启查询分析/索引的字段无法检索）。
 4. `SignatureNotMatch`：AccessKey ID 与 Secret 不配对（或密钥已禁用/轮换），需核对 `config.json`。
 5. `ProjectNotExist`：先怀疑**端点地域不对**，再怀疑权限。金融云端点写错时同样是这个报错，且带 `-1` 的端点能解析成功但指向另一个地域。
