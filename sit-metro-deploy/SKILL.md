@@ -1,12 +1,12 @@
 ---
-name: sit-metro-jumpserver-deploy
-description: 通过 JumpServer 堡垒机部署 SIT 测试环境的地铁业务服务（metro）。当用户要求部署地铁服务、发布 metro 相关服务、重启地铁服务、查看地铁服务状态、新增地铁服务配置时使用；自有业务的 SIT 服务部署走 sit-124-jumpserver-deploy，两者跳板机与目标机不同，不可混用。支持交互式和非交互式部署。
+name: sit-metro-deploy
+description: 通过 JumpServer 堡垒机部署 SIT 测试环境的地铁业务服务（metro）。当用户要求部署地铁服务、发布 metro 相关服务、重启地铁服务、查看地铁服务状态、新增地铁服务配置、查某个 metro 服务/仓库的代码目录或发布脚本在哪个路径（含南京机）时使用；自有业务的 SIT 服务部署走 sit-124-deploy，两者跳板机与目标机不同，不可混用。支持交互式和非交互式部署。
 version: 1.0.0
 ---
 
 # 地铁服务 JumpServer 部署工具
 
-> **适用范围**：SIT 测试环境的**地铁业务**服务部署。链路是本地 → `jump.unservice.net:2222` 跳板机 → `test-nanjing-tools001` 等目标机。自有业务的服务部署走 `sit-124-jumpserver-deploy`（跳板机 `8.139.6.141:2222` → 目标机 `sityun124`），跳板机和目标机都不一样，别拿本技能发。
+> **适用范围**：SIT 测试环境的**地铁业务**服务部署。链路是本地 → `jump.unservice.net:2222` 跳板机 → `test-nanjing-tools001` 等目标机。自有业务的服务部署走 `sit-124-deploy`（跳板机 `8.139.6.141:2222` → 目标机 `sityun124`），跳板机和目标机都不一样，别拿本技能发。
 
 ## 操作边界（必须遵守）
 
@@ -14,6 +14,7 @@ version: 1.0.0
 
 - 允许的命令只有这六个子命令：`deploy` / `issue` / `start` / `stop` / `restart` / `verify`（即 `./<脚本> [rcmd] <动作>`），不要用 `bash -c` 拼别的东西。
 - 允许在目标机执行的其它命令仅限**只读排查**：`ls`、`cat`、`head`、`tail`、`ps`、`ss`、`netstat`、`grep`、`git status/log/remote -v/rev-parse --abbrev-ref HEAD`、`test -d/-f/-e`。这些走 `./deploy.sh --readonly "<单条命令>"`（不执行任何部署动作）：只接受白名单开头的一条命令，含 `;` `&` `|` `$` `` ` `` `>` `<` 换行的直接拒，`git` 也只认上面那几个只读子命令。
+- 只读检索通道 `-f`：`./deploy.sh -f <关键词>` 查代码仓库与发布脚本，`-f /opt/...` 看目录或脚本内容（`--tail` 看文件末尾）。命令由工具内部拼装，只做 `ls`/`find`/`grep`/`head`/`tail`/`git` 查询，不落地文件、不动服务，可作为部署前的常规取证，不需要额外确认。
 - 禁止执行（即使用户没提到也不行，需要先取得用户明确同意并说明影响）：
   - 文件与权限：`rm`、`mv`、`cp` 覆盖、`touch`/`>` 写配置、`chmod`、`chown`、`mkdir`、建软链、改 `/etc` 下任何文件
   - 进程与服务：`kill`、`pkill`、`systemctl`、`service`、重启机器或数据库实例
@@ -21,15 +22,15 @@ version: 1.0.0
   - Git 破坏性操作：`reset --hard`、`clean`、`checkout -- <file>`、`push`、删分支、`rebase`
   - 数据库：DDL、`UPDATE`/`DELETE`、导入导出、直接改配置中心里的值
 - 不在目标机留下任何临时文件、备份或日志；本地临时探测脚本（`_probe.py` 之类）用完即删。
-- 动作有破坏性后果的（`deploy`/`issue`/`restart`/`stop` 会影响 SIT 运行中的服务）只在用户明确要求时执行，绝不作为"顺手验证"或"清理"的一部分；`verify` 和 `--readonly` 是只读的，可放心使用。
+- 动作有破坏性后果的（`deploy`/`issue`/`restart`/`stop` 会影响 SIT 运行中的服务）只在用户明确要求时执行，绝不作为"顺手验证"或"清理"的一部分；`--readonly`、`-f` 是纯取证，`verify` 不改服务状态，但 `-a <动作>` 通道会先在 `code_path` 上 `git fetch/checkout/pull`（动仓库工作副本），所以 `-a verify` 不是零副作用。
 - `--api` 通道在构建机上跑一条 `curl` 打运行机，不落地文件、不改服务状态；但它会真正命中 SIT 应用接口，`POST/PUT/DELETE` 可能写库。默认方法 GET，非 GET 会先告警 5 秒，只在用户明确要调这个接口时使用。
 
 ## 工具位置
 
 ```
-skills/sit-metro-jumpserver-deploy/
+skills/sit-metro-deploy/
 ├── SKILL.md
-├── deploy_jumpserver.py   # 主程序
+├── deploy.py              # 主程序
 ├── api_shim.py            # 本地 127.0.0.1 HTTP shim（Postman/浏览器联调用）
 ├── deploy.sh              # 启动脚本
 ├── deploy_config.json     # 跳板机凭据(jump) + 服务注册表，含明文口令，不入库
@@ -38,7 +39,7 @@ skills/sit-metro-jumpserver-deploy/
 
 > 首次使用：`cp deploy_config.example.json deploy_config.json`，填入 `jump.password`（口令已不再硬编码在脚本里，缺失时工具会直接报错提示）。
 
-> 路径相对技能根目录，工具随技能一起分发：仓库侧技能目录直接挂在仓库根下（`<仓库根>/sit-metro-jumpserver-deploy/`，没有 `skills/` 中间层），已安装副本在 `~/.qoder/skills/sit-metro-jumpserver-deploy/`（与仓库目录同名），两边内容一致，用仓库根的 `sync_skill.sh` 同步。下面所有命令都在本技能目录下执行。
+> 路径相对技能根目录，工具随技能一起分发：仓库侧技能目录直接挂在仓库根下（`<仓库根>/sit-metro-deploy/`，没有 `skills/` 中间层），已安装副本在 `~/.qoder/skills/sit-metro-deploy/`（与仓库目录同名），两边内容一致，用仓库根的 `sync_skill.sh` 同步。下面所有命令都在本技能目录下执行。
 
 ## 运行方式
 
@@ -70,6 +71,12 @@ skills/sit-metro-jumpserver-deploy/
 ./deploy.sh --readonly "ls -1 /opt/receipt/metro-receipt"
 ./deploy.sh --readonly "cat /opt/receipt/metro-receipt/metro-receipt"
 ./deploy.sh -s nanjing-metro-retro --readonly "ls -1 /opt/receipt/metro-retro"
+
+# 只读检索 /opt：代码仓库 + 发布脚本（不执行任何部署动作）
+./deploy.sh -f metro-retro
+./deploy.sh -f metro -d receipt
+./deploy.sh -f /opt/receipt/metro-retro
+./deploy.sh -f metro-retro -H test-nanjing-tools001      # 南京那台机单独查
 
 # 调用运行机接口（构建机上 curl，响应 base64 回本地还原；服务需配 api_base）
 ./deploy.sh -s metro-receipt --api "/receipt/query?no=xxx"
@@ -176,7 +183,49 @@ TARGET_USER = "tsm-local"        # JumpServer 账号名，实际系统用户 tsm
 - 没有 LISTEN 行（服务未启动或被权限过滤看不到）时，端口/pid 写 `—`，并在表下说明现象；`-H` 探测不到资产就写 IP `—`，不要拿邻近机器补。
 - 控制台是 GBK，中文串 grep 匹配不到；取 IP 用 ASCII 正则，例如 `grep -aoE "<运行机>.*192\.168\.[0-9]+\.[0-9]+"`。
 
+## 只读检索 /opt（代码目录 + 发布脚本）
+
+`-f` 走同一条链路，只做检索与读取（内部拼好的 `ls`/`find`/`grep`/`head`/`git` 只读命令），不执行任何部署动作、不写任何东西，约 15s 一次。它和 `--readonly` 是两条通道：`--readonly` 是你给一条白名单单命令，`-f` 是工具固定的检索流程。
+
+### 用法
+
+```bash
+./deploy.sh -f metro-retro                              # 默认机 test-tools001
+./deploy.sh -f metro-retro -H test-nanjing-tools001     # 南京机要单独查一次
+./deploy.sh -f metro -d receipt                         # 只搜某个域目录
+./deploy.sh -f metro-benefit                            # 服务目录名（仓库路径不含它，走兜底）
+./deploy.sh -f /opt/receipt/metro-retro                 # 绝对路径：列目录
+./deploy.sh -f /opt/receipt/metro-retro/metro-retro     # 脚本正文（jar 这类二进制只给 ls）
+./deploy.sh -f /opt/receipt/metro-retro/code/metro-retro/.git/logs/HEAD --tail   # 文件末尾（判分支何时动过）
+```
+
+关键词只允许字母数字与 `._-`（≥2 字符），路径只允许 `/opt/` 开头，越界拒绝执行。
+
+### 域目录（实测）
+
+- **test-tools001**：`receipt` `little` `manage` `front` `spi-getcode` `spi-gateway` `nantong`（南通是独立前缀，下面再分同样几类）；另有 `DEV` 和 `CODE`——老仓库与备份 checkout 集中在这里，`/opt/DEV/metro-retro` 就有两份同名仓库。
+- **test-nanjing-tools001**：`receipt` `little` `manage` `front` `spi-getcode`，没有 `DEV` / `CODE` / `nantong`。
+
+### 读结果时注意
+
+- **两台机的路径一模一样，只有机器不同**：`/opt/receipt/metro-retro` 在 test-tools001 是八城补登、在 test-nanjing-tools001 是南京补登，`code_path` 目录名相同但仓库分属 `ext_metro/` 与 `nanjing_ext_metro/`。查之前先确定查哪台，输出的标题会写明命中的是哪台机。
+- 检索匹配整条路径，`-f metro` 这种宽词会占满 10 块上限，用 `-d` 或换更具体的词。
+- 同一服务常有多份 checkout：远端是 `codeup.aliyun.com` 的才是现用仓库，`gitlab.allcitygo.com` 是老的；`*bak`、`-all`、`-allcitygo`、尾部数字都按备份处理。
+- **仓库路径 0 命中会自动兜底**：改按「服务目录名」检索（`code/` 的同级目录），先给服务目录 + 它自己的发布脚本变量（含 `startok_text`）+ 该脚本实际用的仓库，再接常规仓库结果块。`metro-benefit`、`ace-merchant`、`ace-bm-api` 这类「一个 `code/metro-pay` 服务多个目录」的只有走兜底才查得到——服务目录名不出现在仓库路径里。
+- 命中 0 个（仓库和服务目录都空）时再用 `--readonly "ls -1 /opt/<域>"` 看一层目录，仓库不一定按 `<服务>/code/<仓库>` 摆（东莞那类直接放 `/opt/CODE/<仓库>`）。
+
+### 每个命中会给什么
+
+仓库绝对路径、基目录、当前分支、最新提交、远端地址、未提交改动数、发布脚本候选（`<目录>/<同名文件>` 优先，`.bak*` / `.orig` / `~` 已过滤）、jar 名，以及脚本自己声明的 `code_dir` / `jar_name` / `pro_port` / `deploy_host` / `issue_hosts` / `startok_text`。已注册服务会回显配置里现用的 `script_path` / `script_name` / `branch` / `target_host`；未注册的给一段可粘贴的注册片段。
+
 ## 新增服务
+
+先 `./deploy.sh -f <关键词>` 取证（必要时 `-H test-nanjing-tools001` 再查一次南京机），再 `./deploy.sh -f <脚本绝对路径>` 打开脚本核对变量，最后才写配置——**别按服务名猜路径**，也不要只按下面模板套。
+
+1. `-f <关键词>` → 拿到仓库绝对路径（`code_path`）与发布脚本路径（`script_path` = 脚本所在目录，即脚本里的 `$bash_path`）。
+2. `-f <脚本路径>` → 核对 `code_dir` / `jar_name` / `pro_port` / `issue_hosts` / `deploy_host`：端口和运行机以脚本为准；顺带确认脚本支持 `rcmd`（正文里有 `rcmd` 分支），否则 `restart/verify` 转不到 issue 机。
+3. 写 `deploy_config.json`（键名用现网服务目录名），南京环境补 `target_host`；改完 `./sync_skill.sh sit-metro-deploy` 同步 `~/.qoder/skills` 副本，再 `./deploy.sh -l` 校验 JSON。
+4. 首次接入只跑 `-a verify`；`-a` 会先 `git fetch/checkout/pull`（动仓库工作副本），`deploy` / `issue` / `restart` / `stop` 只在用户明确要求时执行。
 
 编辑 `deploy_config.json`，在 `services` 下添加：
 
@@ -322,11 +371,11 @@ metro 服务目录分布：`/opt/little`（ech5）、`/opt/manage`（卡管）�
                                                       └→ 南京：test-nanjing-tools001(192.168.24.176)
 ```
 
-与 sit-124-jumpserver-deploy 的关键差异（已在本副本中修复）：
+与 sit-124-deploy 的关键差异（已在本副本中修复）：
 - **主机密钥**：这台 JumpServer 只提供 `ssh-rsa`(SHA-1)，paramiko>=4 已移除该算法。脚本顶部 `_enable_legacy_host_keys()` 会补回 `_preferred_keys` / `_key_info` / `RSAKey.HASHES`。
 - **行尾符**：CoIN 交互菜单只识别 `\r`，发 `\n` 时输入仅回显、不执行。`_sendline` 统一使用 `\r`。
 
-其余实现与 sit-124-jumpserver-deploy 一致：`get_pty + invoke_shell` 取伪终端，`/主机名` 搜索资产并解析管道分隔表格，在 `ID>` 提示符下按 `target_user`（账号名 `tsm-local`，对应系统用户 `tsm`）选择账号并发送编号，命令完成通过拆分哨兵字符串（`echo 'p1''p2'`）检测。
+其余实现与 sit-124-deploy 一致：`get_pty + invoke_shell` 取伪终端，`/主机名` 搜索资产并解析管道分隔表格，在 `ID>` 提示符下按 `target_user`（账号名 `tsm-local`，对应系统用户 `tsm`）选择账号并发送编号，命令完成通过拆分哨兵字符串（`echo 'p1''p2'`）检测。
 
 ## 常见问题
 

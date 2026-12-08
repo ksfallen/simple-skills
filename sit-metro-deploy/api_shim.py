@@ -3,7 +3,7 @@
 """
 地铁测试环境接口本地 shim —— 把 127.0.0.1:<port> 的 HTTP 请求经堡垒机转发到运行机。
 
-JumpServer 的 2222 禁用了 TCP 转发，本地做不了 `ssh -L` 真隧道；本工具复用 deploy_jumpserver
+JumpServer 的 2222 禁用了 TCP 转发，本地做不了 `ssh -L` 真隧道；本工具复用 deploy.py
 的 --api 通道（构建机上 curl + base64 回传），维持一条常驻堡垒机会话，把本机端口上的
 每个请求转成一次 curl。因此它是「能用的近似」而不是隧道：每请求一个 shell 往返（秒级），
 SSE / WebSocket / 分块流式不支持，请求体受 pty 单行长度限制。
@@ -21,7 +21,7 @@ import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import deploy_jumpserver as dj  # noqa: E402
+import deploy as dj  # noqa: E402
 
 # 逐跳头不能原样转发
 HOP_BY_HOP = {"host", "connection", "content-length", "keep-alive", "upgrade",

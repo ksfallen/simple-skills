@@ -9,29 +9,44 @@
   通过 JumpServer 交互菜单搜索目标 IP，自动连接后在同一 channel 执行命令。
 
 用法:
-    python deploy_jumpserver.py                     # 交互式部署
-    python deploy_jumpserver.py -l                  # 仅列出服务
-    python deploy_jumpserver.py -s <服务名>          # 直接部署指定服务
-    python deploy_jumpserver.py -s <服务名> -a <操作> # 直接执行指定操作
+    python deploy.py                     # 交互式部署
+    python deploy.py -l                  # 仅列出服务
+    python deploy.py -s <服务名>          # 直接部署指定服务
+    python deploy.py -s <服务名> -a <操作> # 直接执行指定操作
 
 deploy_config.json配置：
 "服务名": {
   "script_name": "脚本相对路径",
   "script_path": "/opt/xxx",
   "code_path": "/opt/xxx/code",
-  "branch": "develop",
+  "branch": "stable",
   "label": "中文名"
 }
 """
 
 import paramiko
 import argparse
+import base64
 import re
 import sys
 import os
+import shlex
 import socket
 import time
 import json
+
+
+def _enable_legacy_host_keys():
+    """旧版 JumpServer 只提供 ssh-rsa(SHA-1) 主机密钥，paramiko>=4 默认已移除该算法"""
+    if "ssh-rsa" in paramiko.Transport._preferred_keys:
+        return
+    from cryptography.hazmat.primitives.hashes import SHA1
+    paramiko.Transport._preferred_keys = tuple(paramiko.Transport._preferred_keys) + ("ssh-rsa",)
+    paramiko.Transport._key_info["ssh-rsa"] = paramiko.RSAKey
+    paramiko.RSAKey.HASHES.setdefault("ssh-rsa", SHA1)
+
+
+_enable_legacy_host_keys()
 
 # ─── 跳板机和目标服务器配置 ───────────────────────────
 # 跳板机地址与凭据从 deploy_config.json 的 jump 节点读取（该文件不入库，模板见 deploy_config.example.json）
@@ -40,8 +55,10 @@ JUMP_PORT = 2222
 JUMP_USER = ""
 JUMP_PASS = ""
 
-TARGET_HOST = "sityun124"
-TARGET_USER = "tsm"
+TARGET_HOST = "test-tools001"
+TARGET_USER = "tsm-local"
+# 南京地铁的服务在 deploy_config.json 中用 "target_host": NANJING_TARGET_HOST 覆盖
+NANJING_TARGET_HOST = "test-nanjing-tools001"
 
 SERVICES_DIR = "/opt"
 
@@ -56,7 +73,7 @@ DEPLOY_SCRIPT_PRIORITY = [
 
 # ─── 服务注册表 & 通用命令模板 ─────────────────────────
 # 所有服务共享同一套子命令，脚本名自动替换
-# {script} 会在运行时被替换为实际的脚本名（如 ./equities-core, ./citytsm-pm）
+# {script} 会在运行时被替换为实际的脚本名（如 ./metro-retro）
 COMMON_COMMANDS = {
     "deploy":  {"cmd": "./{script} deploy",       "desc": "打包和部署服务"},
     "issue":   {"cmd": "./{script} issue",         "desc": "发布服务"},
@@ -68,7 +85,8 @@ COMMON_COMMANDS = {
 COMMAND_ORDER = ["deploy", "issue", "start", "stop", "restart", "verify"]
 
 
-def _build_svc(script_name, script_path, code_path=None, branch="develop", label=None):
+def _build_svc(script_name, script_path, code_path=None, branch="stable", label=None,
+               target_host=None, target_user=None, api_base=None):
     """用通用命令模板构建单个服务的配置"""
     commands = {}
     for key, tpl in COMMON_COMMANDS.items():
@@ -79,6 +97,9 @@ def _build_svc(script_name, script_path, code_path=None, branch="develop", label
         "code_path": code_path or script_path,
         "branch": branch,
         "label": label,
+        "target_host": target_host,
+        "target_user": target_user,
+        "api_base": api_base,
         "commands": commands,
         "command_order": COMMAND_ORDER[:],
     }
@@ -103,8 +124,11 @@ def load_service_registry():
             script_name=cfg.get("script_name", name),
             script_path=cfg["script_path"],
             code_path=cfg.get("code_path"),
-            branch=cfg.get("branch", "develop"),
+            branch=cfg.get("branch", "stable"),
             label=cfg.get("label"),
+            target_host=cfg.get("target_host"),
+            target_user=cfg.get("target_user"),
+            api_base=cfg.get("api_base"),
         )
 
 
@@ -266,8 +290,11 @@ class JumpServerSession:
         self._chan.sendall(text.encode('utf-8'))
 
     def _sendline(self, text=""):
-        """向 channel 发送一行（带换行）"""
-        self._chan.sendall((text + '\n').encode('utf-8'))
+        """向 channel 发送一行（带换行）
+
+        JumpServer CoIN 菜单只识别 CR，不处理 LF，统一用 \\r。
+        """
+        self._chan.sendall((text + '\r').encode('utf-8'))
 
     def _recv(self, max_bytes=4096):
         """非阻塞读取，返回解码后的字符串"""
@@ -488,7 +515,9 @@ class JumpServerSession:
         返回 (estimated_exit_code, full_output)。
         """
         # 使用哨兵标记来检测命令结束
-        sentinel = f"__CMD_END_{id(cmd)}_{int(time.time())}__"
+        # 必须带随机后缀：只用 id(cmd)+秒会让两条间隔小于 1s 的命令撞上同一个哨兵，
+        # 于是新命令刚发出就被上一行残留的回显判定为「已完成」，返回空输出。
+        sentinel = f"__CMD_END_{id(cmd)}_{int(time.time())}_{os.urandom(3).hex()}__"
         # 拆分哨兵：echo 'part1''part2' 输出完整哨兵，但命令回显不包含完整串
         half = len(sentinel) // 2
         part1, part2 = sentinel[:half], sentinel[half:]
@@ -624,6 +653,318 @@ def find_deploy_scripts(session, service_path):
 
     scripts.sort(key=priority)
     return scripts
+
+
+# ─── /opt 只读检索（代码目录 / 发布脚本）───────────────────
+# 目标机 git 较老，只用兼容写法：不用 git -C / git remote get-url / git branch --show-current
+PROBE_KEYWORD_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_.\-]{1,40}$')
+PROBE_PATH_RE = re.compile(r'^/opt/[A-Za-z0-9][A-Za-z0-9_.\-/]{1,200}$')
+PROBE_TAG_RE = re.compile(r'^([RBGCXJ])\|([^$"`;|]{0,300})$')
+PROBE_TAG_RE_G = re.compile(r'^G\|([^$"`;]{0,300})$')
+# 脚本里的关键变量：值可以含 $ " ( )，但必须以 变量名= 开头，回显碎片不会长这样
+PROBE_TAG_RE_K = re.compile(r"^K\|([A-Za-z_][A-Za-z0-9_]*=.{0,200})$")
+PROBE_DONE = "__PROBE_DONE__"
+
+
+def build_search_cmd(root, keyword):
+    """只读检索仓库路径：按 /opt/<域>/[<服务>…]/code/<仓库> 的目录规律直接 glob
+
+    不用 find 整棵 /opt（遍历慢且 sort 缓冲会让前面一段时间毫无输出，
+    正好撞上会话的空闲判定被掐断），也不用 ls -d（部分 ls 给目录补尾斜杠，路径裁剪会失效）。
+    """
+    pats = ' '.join(
+        f"{root}{tail}/.git"
+        for tail in ("/*", "/*/*", "/*/code/*", "/*/*/code/*",
+                     "/*/*/*/code/*", "/*/*/*/*/code/*"))
+    return (
+        f'for d in {pats}; do [ -d "$d" ] || continue; r=${{d%/.git}};'
+        f' case "$r" in */.jenkins/*) continue;; esac; echo "$r"; done'
+        f" | grep -iE '{keyword}' | sort -u | head -10;"
+        f" echo '{PROBE_DONE[:12]}''{PROBE_DONE[12:]}'"
+    )
+
+
+def build_detail_cmd(repos, root):
+    """对已知仓库路径补 git 信息与发布脚本候选"""
+    return (
+        'for r in ' + ' '.join(repos) + '; do'
+        ' echo "R|$r";'
+        ' b=${r%/code/*}; [ "$b" = "$r" ] && b=$(dirname "$r"); echo "B|$b";'
+        ' cd "$r";'
+        ' echo "G|$(git rev-parse --abbrev-ref HEAD 2>/dev/null)"'
+        '"|$(git log -1 --oneline --no-color 2>/dev/null | cut -c1-100'
+        ''' | tr -d '\\044\\140\\073\\174')"'''
+        '"|$(git config --get remote.origin.url 2>/dev/null)";'
+        ' echo "C|$(git status -s --no-color 2>/dev/null | grep -c .)";'
+        f' cd {root};'
+        ' for x in $(find "$b" -maxdepth 2 -type f -perm -u+x -size -64k'
+        " -not -path '*/.git/*' -not -path '*/code/*' -not -path '*/node_modules/*'"
+        " -not -name '*.bak*' -not -name '*.orig' -not -name '*~'"
+        ' 2>/dev/null | head -12); do echo "X|$x";'
+        " grep -hE '^(me|code_dir|jar_name|pro_port|deploy_host|issue_hosts|startok_text)=' \"$x\""
+        ' 2>/dev/null | head -8 | sed \'s/[[:space:]]*#.*//; s/^/K|/\'; done;'
+        ' find "$b" -maxdepth 2 -name "*.jar" 2>/dev/null | head -6 | sed \'s/^/J|/\';'
+        f" done; echo '{PROBE_DONE[:12]}''{PROBE_DONE[12:]}'"
+    )
+
+
+def parse_probe_output(out):
+    blocks = []
+    for raw in out.splitlines():
+        line = raw.strip()
+        if line.startswith('G|'):
+            m = PROBE_TAG_RE_G.match(line)
+            if not m:
+                continue
+            parts = [p.strip() for p in m.group(1).split('|')]
+            if blocks:
+                blocks[-1]['branch'] = parts[0] if parts else ''
+                blocks[-1]['commit'] = parts[1].rstrip('\ufffd')[:60] if len(parts) > 1 else ''
+                blocks[-1]['remote'] = parts[2] if len(parts) > 2 else ''
+            continue
+        if line.startswith('K|'):
+            m = PROBE_TAG_RE_K.match(line)
+            if m and blocks and blocks[-1]['scripts']:
+                blocks[-1]['keys'].setdefault(
+                    blocks[-1]['scripts'][-1], []).append(m.group(1))
+            continue
+        m = PROBE_TAG_RE.match(line)
+        if not m:
+            continue
+        tag, val = m.group(1), m.group(2).strip()
+        if tag == 'R':
+            blocks.append({'repo': val, 'base': '', 'branch': '', 'commit': '',
+                           'remote': '', 'dirty': '', 'scripts': [], 'keys': {},
+                           'jars': []})
+        elif not blocks:
+            continue
+        elif tag == 'B':
+            blocks[-1]['base'] = val
+        elif tag == 'C':
+            blocks[-1]['dirty'] = val
+        elif tag == 'X':
+            blocks[-1]['scripts'].append(val)
+        elif tag == 'J':
+            blocks[-1]['jars'].append(val)
+    return blocks
+
+
+def pick_release_script(block):
+    """<目录>/<同名文件> 最像发布脚本；否则退回第一个候选"""
+    scripts = block['scripts']
+    if not scripts:
+        return None
+    for s in scripts:
+        parent, base = os.path.basename(os.path.dirname(s)), os.path.basename(s)
+        if parent and parent == base:
+            return s
+    return scripts[0]
+
+
+def registered_names(repo, base):
+    """哪些已注册服务的 code_path / script_path 落在这个仓库或基目录下"""
+    hits = []
+    for name, cfg in SERVICE_REGISTRY.items():
+        paths = (str(cfg.get('code_path', '')), str(cfg.get('script_path', '')))
+        if repo in paths or any(p == base or p.startswith(base + '/') for p in paths):
+            hits.append(name)
+    return sorted(set(hits))
+
+
+def probe_target(session, keyword, domain=None):
+    """只读：在目标机 /opt 下查代码仓库和发布脚本，不做任何修改"""
+    if not PROBE_KEYWORD_RE.match(keyword):
+        log_err("检索词只允许字母/数字/._-（≥2 字符），且不能以分隔符开头")
+        return 1
+    root = f"{SERVICES_DIR}/{domain}" if domain else SERVICES_DIR
+    if domain and not PROBE_KEYWORD_RE.match(domain):
+        log_err("域目录名同上限制")
+        return 1
+
+    local_hits = [n for n in SERVICE_REGISTRY if keyword.lower() in n.lower()]
+    if local_hits:
+        hosts = {SERVICE_REGISTRY[n].get('target_host') or TARGET_HOST for n in local_hits}
+        log_info(f"本地已注册同名/近似服务: {', '.join(local_hits)}"
+                 + (f"（在 {', '.join(sorted(hosts))}）" if len(hosts) > 1 else ""))
+
+    log_info(f"在 {session.target_host}:{root} 下检索代码仓库（只读）...")
+    _, out = session.exec_on_target(
+        build_search_cmd(root, keyword), show_output=False, timeout=180)
+    repos = [l.strip() for l in strip_ansi(out).splitlines()
+             if l.strip().startswith(root + '/') and ' ' not in l.strip()]
+    repos = [r for r in dict.fromkeys(repos) if PROBE_PATH_RE.match(r)][:10]
+    if PROBE_DONE not in strip_ansi(out):
+        log_warn("检索命令未正常结束（可能超时或输出被截断），结果可能不全")
+    if not repos:
+        log_info(f"{session.target_host}:{root} 下没有仓库路径含 '{keyword}' 的 git 仓库，"
+                 f"改按服务目录检索 ...")
+        return probe_service_dirs(session, keyword, root)
+
+    log_info(f"命中 {len(repos)} 个仓库，读取分支与发布脚本 ...")
+    _, out = session.exec_on_target(
+        build_detail_cmd(repos, root), show_output=False, timeout=240)
+    blocks = parse_probe_output(out)
+    if PROBE_DONE not in strip_ansi(out):
+        log_warn("详情命令未正常结束，下面结果可能不全")
+
+SERVICE_SKIP = '*/code/|*/logs/|*/log/|*/bak/|*/target/|*/download/|*/upload/|*/node_modules/|*/html/|*/html_bak/|*/operation/'
+SCRIPT_SKIP = '*.bak*|*~|*.orig|*.jar|*.war|*.log|*.run|*.yml|*.properties|*.xml'
+# 脚本正文里值得回显的变量（startok_text 用来定中文服务名）
+SCRIPT_KEYS = '^(me|code_dir|jar_name|pro_port|deploy_host|issue_hosts|startok_text)='
+
+
+def build_service_cmd(root, keyword):
+    """兜底检索：按「服务目录名」找部署目录，并带出该目录自己的脚本和它实际用的仓库
+
+    一个 code/ 常同时服务多个目录（/opt/receipt/metro-pay 下 ace-pay、metro-benefit-core、
+    ace-merchant），仓库路径里不含服务目录名，只检索仓库路径会 0 命中。
+    """
+    cdirs = ' '.join(f"{root}{tail}/code" for tail in ("/*", "/*/*", "/*/*/*", "/*/*/*/*"))
+    return (
+        f'for c in {cdirs}; do [ -d "$c" ] || continue; p=${{c%/code}};'
+        ' for d in "$p"/*/; do case "$d" in ' + SERVICE_SKIP + ') continue;; esac;'
+        ' echo "S|${d%/}"; done; done'
+        f" | grep -iE '{keyword}' | sort -u | head -8 | while read l; do"
+        ' s=${l#S|}; echo "S|$s";'
+        ' for x in "$s"/*; do [ -f "$x" ] && [ -x "$x" ] || continue;'
+        ' case "$x" in ' + SCRIPT_SKIP + ') continue;; esac;'
+        ' echo "P|$x";'
+        ' grep -hE \'' + SCRIPT_KEYS + '\' "$x" 2>/dev/null | head -8'
+        ' | sed \'s/[[:space:]]*#.*//; s/^/K|/\'; done;'
+        ' for cdir in "$s/code" "$(dirname "$s")/code"; do [ -d "$cdir" ] || continue;'
+        ' for r in "$cdir"/*/; do [ -d "$r.git" ] && echo "Q|${r%/}"; done; done; done;'
+        f" echo '{PROBE_DONE[:12]}''{PROBE_DONE[12:]}'"
+    )
+
+
+def parse_service_output(out):
+    hits = []
+    for raw in out.splitlines():
+        line = raw.strip()
+        if line.startswith('K|'):
+            m = PROBE_TAG_RE_K.match(line)
+            if m and hits and hits[-1]['scripts']:
+                hits[-1]['scripts'][-1][1].append(m.group(1))
+            continue
+        m = re.match(r'^([SPQ])\|(/opt/[^$"`;\s]{1,220})$', line)
+        if not m:
+            continue
+        tag, val = m.group(1), m.group(2).rstrip('/')
+        if tag == 'S':
+            hits.append({'dir': val, 'scripts': [], 'repos': []})
+        elif not hits:
+            continue
+        elif tag == 'P':
+            hits[-1]['scripts'].append([val, []])
+        elif val not in hits[-1]['repos']:
+            hits[-1]['repos'].append(val)
+    return hits
+
+
+def render_service_hits(hits):
+    print(f"\n{color('═══ 按服务目录命中 ═══', Colors.BOLD)}  {len(hits)} 个部署目录\n")
+    for h in hits:
+        print(f"{color('服务目录', Colors.BOLD)}  {h['dir']}")
+        for path, keys in h['scripts']:
+            print(f"  脚本   : {path}")
+            for kv in keys:
+                print(f"        {color(kv.replace('\"', ''), Colors.CYAN)}")
+        if not h['scripts']:
+            log_warn("  该目录下没有可执行的发布脚本（可能只是数据目录）")
+        print(f"  代码仓库: {', '.join(h['repos']) or '未找到（该目录及父级都没有 code/）'}")
+        print()
+
+
+def probe_service_dirs(session, keyword, root):
+    """仓库检索 0 命中时的兜底流程"""
+    _, out = session.exec_on_target(
+        build_service_cmd(root, keyword), show_output=False, timeout=240)
+    if PROBE_DONE not in strip_ansi(out):
+        log_warn("兜底检索未正常结束，结果可能不全")
+    hits = parse_service_output(out)
+    if not hits:
+        log_warn(f"{session.target_host}:{root} 下既没有匹配的仓库，也没有匹配的服务目录")
+        print(f"  提示: 换更短的关键词或去掉 -d；南京地铁那套在另一台机，加 -H {NANJING_TARGET_HOST} 再查。")
+        return 0
+    render_service_hits(hits)
+    repos = [r for r in dict.fromkeys(
+        rep for h in hits for rep in h['repos']) if PROBE_PATH_RE.match(r)][:10]
+    if repos:
+        log_info(f"顺带取这些仓库的分支与提交（{len(repos)} 个）...")
+        _, out = session.exec_on_target(
+            build_detail_cmd(repos, root), show_output=False, timeout=240)
+        render_repo_blocks(parse_probe_output(out), session.target_host)
+    return 0
+
+
+def render_repo_blocks(blocks, host=None):
+    print(f"\n{color('═══ 检索结果 ═══', Colors.BOLD)}  "
+          f"{(host + ' 命中 ') if host else '命中 '}{len(blocks)} 个仓库\n")
+    for blk in blocks:
+        print(f"{color('仓库', Colors.BOLD)}  {blk['repo']}")
+        print(f"  基目录 : {blk['base']}")
+        print(f"  分支   : {color(blk['branch'] or '未知', Colors.YELLOW)}"
+              f"   未提交改动: {blk['dirty'] or '?'} 项"
+              + (color("  ← 部署脚本会 reset/clean，先确认", Colors.RED)
+                 if blk['dirty'] not in ('', '0') else ""))
+        if blk['commit']:
+            print(f"  最新   : {blk['commit']}")
+        if blk['remote']:
+            print(f"  远端   : {blk['remote']}")
+        names = registered_names(blk['repo'], blk['base'])
+        for n in names:
+            cfg = SERVICE_REGISTRY[n]
+            print(f"  已注册 : {color(n, Colors.GREEN)}"
+                  f"{'（' + cfg['label'] + '）' if cfg.get('label') else ''}")
+            print(f"      现用 script_path={cfg['script_path']}  "
+                  f"script_name={cfg.get('script_name', n)}  branch={cfg.get('branch')}"
+                  + (f"  host={cfg['target_host']}" if cfg.get('target_host') else ""))
+            print(f"      跑状态: ./deploy.sh -s {n} -a verify")
+        if blk['scripts']:
+            print(f"  发布脚本候选:")
+            best = pick_release_script(blk)
+            for s in blk['scripts']:
+                mark = color("  ← 最可能", Colors.CYAN) if s == best else ""
+                print(f"      {s}{mark}")
+                if s == best:
+                    for kv in blk['keys'].get(s, []):
+                        print(f"        {color(kv.replace('\"', ''), Colors.CYAN)}")
+        else:
+            log_warn(f"  {blk['base']} 下没找到可执行的小体积脚本（脚本可能改名、在别的目录，或 -f 换成目录名再查）")
+        if blk['jars']:
+            jars = list(dict.fromkeys(os.path.basename(j) for j in blk['jars']))
+            print(f"  jar    : {', '.join(jars)}")
+        best = pick_release_script(blk)
+        if best and not names:
+            svc_dir, svc_file = os.path.dirname(best), os.path.basename(best)
+            print(f"  可执行 : cd {svc_dir} && ./{svc_file} rcmd verify")
+            print(f"  注册用 : \"{os.path.basename(blk['repo'])}\": {{ \"script_name\": \"{svc_file}\", "
+                  f"\"script_path\": \"{svc_dir}\", \"code_path\": \"{blk['repo']}\", "
+                  f"\"branch\": \"{blk['branch'] or 'stable'}\", \"label\": \"\" }}")
+            print(f"  注意   : 南京地铁的服务还要加 \"target_host\": \"{NANJING_TARGET_HOST}\"；"
+                  f"script_path 就是脚本的工作目录，照上面补进 deploy_config.json 后先 verify 再 deploy")
+        print()
+    return 0
+
+
+def probe_show_path(session, path, tail=False):
+    """只读：查看 /opt 下某个目录内容或某个脚本内容（--tail 看末尾，用于 reflog 这类追加型文件）"""
+    if not PROBE_PATH_RE.match(path):
+        log_err("只允许查看 /opt/ 下的路径，且只含字母数字与 ._-/")
+        return 1
+    reader = f"tail -60 {path}" if tail else f"head -80 {path}"
+    nul = f"head -c 256 {path} 2>/dev/null"
+    dollar = "$"
+    print(f"\n{color('═══ ' + path + ' ═══', Colors.BOLD)}\n")
+    session.exec_on_target(
+        # jar/zip 直接 head 会把二进制喷满屏：前 256 字节里出现 NUL 就只给 ls
+        f"ls -l {path} 2>&1 | head -40; echo '──── 内容 ────';"
+        f" if [ ! -f {path} ]; then echo '(目录或不存在，不打印内容)';"
+        f" elif [ \"{dollar}({nul} | wc -c)\" != \"{dollar}({nul} | tr -d '\\000' | wc -c)\" ]; then"
+        f" echo '(前 256 字节含 NUL，判定为二进制，未打印内容)'; else {reader}; fi",
+        show_output=True, timeout=120)
+    print()
+    return 0
 
 
 # ─── 交互选择 ─────────────────────────────────────────
@@ -963,6 +1304,191 @@ def list_only(session):
     return 0
 
 
+# ─── 只读排查通道 ─────────────────────────────────────
+
+READONLY_CMDS = ("ls", "cat", "head", "tail", "ps", "ss", "netstat", "grep", "test", "git")
+READONLY_GIT_SUB = ("status", "log", "remote -v", "rev-parse --abbrev-ref HEAD")
+READONLY_FORBIDDEN = (";", "&", "|", "`", "$", ">", "<", "\n")
+
+
+def check_readonly(cmd):
+    """只读白名单校验：拒绝链式、重定向与命令替换，返回 (是否放行, 拒绝原因)。"""
+    parts = cmd.split()
+    if not parts:
+        return False, "空命令"
+    for bad in READONLY_FORBIDDEN:
+        if bad in cmd:
+            return False, f"禁止 {bad!r}（只读通道不允许链式执行、重定向和命令替换）"
+    head = parts[0]
+    if head not in READONLY_CMDS:
+        return False, f"{head} 不在只读白名单（可用: {'/'.join(READONLY_CMDS)}）"
+    if head == "test" and (len(parts) < 3 or parts[1] not in ("-d", "-f", "-e")):
+        return False, "test 只允许 -d/-f/-e 判断"
+    if head == "git":
+        rest = " ".join(parts[1:])
+        if not any(rest == g or rest.startswith(g + " ") for g in READONLY_GIT_SUB):
+            return False, "git 只允许 status/log/remote -v/rev-parse --abbrev-ref HEAD"
+    return True, ""
+
+
+# ─── 只读接口通道 (--api) ───────────────────────────────
+# 这台 JumpServer 的 2222 禁用了 TCP 转发（实测 direct-tcpip 一律 Administratively
+# prohibited），本地拿不到到运行机的真隧道。改为在构建/分发机上跑一次 curl，把响应
+# （含响应头）整体 base64 回本地解码——pty 只搬 ASCII，中文和二进制不会被改坏。
+# 服务器上不落地任何文件，响应体经管道直接回传。
+
+API_START = "QAAPISTART"
+API_END = "QAAPIEND"
+API_METHODS = ("GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS")
+API_CMD_LIMIT = 3800          # pty 规范模式单行上限 4095，留余量
+API_HEADER_RE = re.compile(r"^[^:\r\n\x00]{1,80}:[^\r\n\x00]{0,500}$")
+
+
+def _api_echo_marker(marker):
+    """拆开的哨兵串：回显里不会出现完整串，只在命令输出里出现"""
+    half = len(marker) // 2
+    return f"echo '{marker[:half]}''{marker[half:]}'"
+
+
+def _api_validate_path(path):
+    if any(c in path for c in "\r\n\x00"):
+        raise ValueError("接口路径不能包含换行")
+    if not re.match(r"^https?://", path):
+        if not path.startswith("/"):
+            path = "/" + path
+    return path
+
+
+def build_api_command(base, path, method, headers, body, curl_timeout):
+    """拼目标机上执行的单条命令，外部输入全部经 shlex.quote"""
+    if method not in API_METHODS:
+        raise ValueError(f"不支持的方法 {method!r}（可用: {'/'.join(API_METHODS)}）")
+    url = path if re.match(r"^https?://", path) else base.rstrip("/") + _api_validate_path(path)
+    if not re.match(r"^https?://", url):
+        raise ValueError(f"不支持的 URL（只允许 http/https）: {url}")
+    for h in headers:
+        if not API_HEADER_RE.match(h):
+            raise ValueError(f"请求头格式不对（应为 'Name: value'）: {h!r}")
+
+    opts = f"-sS -m {int(curl_timeout)} -D - -X {method}"
+    for h in headers:
+        opts += f" -H {shlex.quote(h)}"
+    head = ""
+    if body is not None:
+        b64 = base64.b64encode(body).decode("ascii")
+        head = f"printf %s {shlex.quote(b64)} | base64 -d | "
+        opts += " --data-binary @-"
+
+    cmd = (
+        f"{_api_echo_marker(API_START)}; "
+        f"{head}curl {opts} {shlex.quote(url)} | base64; echo; "
+        f"{_api_echo_marker(API_END)}"
+    )
+    if len(cmd) > API_CMD_LIMIT:
+        raise ValueError(
+            f"命令长度 {len(cmd)} 超过 pty 单行上限（约 {API_CMD_LIMIT}），"
+            f"请求体请压到 ~2.5KB 以内或改用堡垒机 Web 终端"
+        )
+    return cmd, url
+
+
+def _api_split_headers_body(blob):
+    for sep in (b"\r\n\r\n", b"\n\n"):
+        idx = blob.find(sep)
+        if idx != -1:
+            return blob[:idx].decode("utf-8", "replace"), blob[idx + len(sep):]
+    return "", blob
+
+
+def parse_api_output(out):
+    """从会话输出里还原响应：返回 (响应头文本, 响应体 bytes, 诊断文本)"""
+    i = out.find(API_START)
+    j = out.find(API_END, i + 1) if i != -1 else -1
+    if i == -1 or j == -1:
+        return None, None, out.strip()[:2000]
+
+    region = out[i + len(API_START):j]
+    b64, other = [], []
+    for line in region.splitlines():
+        line = line.strip()
+        if not line or line.startswith("echo ") or "__CMD_END_" in line:
+            continue
+        (b64 if re.fullmatch(r"[A-Za-z0-9+/=]+", line) else other).append(line)
+    diag = "\n".join(other)
+    blob = "".join(b64)
+    if not blob:
+        return None, None, diag or "(空响应，curl 无输出)"
+    try:
+        raw = base64.b64decode(blob + "=" * (-len(blob) % 4))
+    except Exception as e:
+        return None, None, f"base64 解码失败 {type(e).__name__}: {e}\n{diag}"
+    head, body = _api_split_headers_body(raw)
+    return head, body, diag
+
+
+def run_api(session, svc_cfg, args):
+    """--api 通道：在构建机上 curl 运行机，本地还原响应"""
+    base = args.api_base or (svc_cfg or {}).get("api_base")
+    if not base:
+        log_err("未配置接口地址：给服务加 api_base，或用 --api-base http://<运行机>:<端口> 指定")
+        return 1
+    body = None
+    if args.api_body_file:
+        try:
+            with open(args.api_body_file, "rb") as f:
+                body = f.read()
+        except OSError as e:
+            log_err(f"读取 --api-body-file 失败: {e}")
+            return 1
+    elif args.api_body is not None:
+        body = args.api_body.encode("utf-8")
+
+    method = (args.api_method or ("POST" if body is not None else "GET")).upper()
+    if method not in API_METHODS:
+        log_err(f"不支持的方法 {method}（可用: {'/'.join(API_METHODS)}）")
+        return 1
+
+    try:
+        cmd, url = build_api_command(base, args.api, method, args.api_header or [],
+                                     body, args.api_timeout)
+    except ValueError as e:
+        log_err(str(e))
+        return 1
+
+    if method != "GET":
+        log_warn(f"{method} {url} 会改动 SIT 运行中的服务状态，5 秒内 Ctrl+C 取消")
+        time.sleep(5)
+
+    log_info(f"接口调用: {method} {url}")
+    _, out = session.exec_on_target(cmd, show_output=False, timeout=max(90, args.api_timeout + 40))
+    head, resp_body, diag = parse_api_output(out)
+    if head is None:
+        log_err("未取得响应（多半是目标机上 curl 不可用或链路不通）")
+        print(diag)
+        return 1
+
+    print(color("─── 响应头 ───", Colors.BOLD))
+    print(head)
+    if diag:
+        print(color("─── curl stderr ───", Colors.YELLOW))
+        print(diag)
+
+    text = resp_body.decode("utf-8", errors="replace")
+    if args.api_out:
+        with open(args.api_out, "wb") as f:
+            f.write(resp_body)
+        log_ok(f"响应体 {len(resp_body)} 字节已写入 {args.api_out}")
+        if len(text) > 2000:
+            text = text[:2000] + f"\n... (截断，完整内容见 {args.api_out})"
+    print(color("─── 响应体 ───", Colors.BOLD))
+    try:
+        print(text if text.strip() else "(空)")
+    except UnicodeEncodeError:
+        print(text.encode(sys.stdout.encoding or "gbk", errors="replace").decode(
+            sys.stdout.encoding or "gbk", errors="replace"))
+    return 0
+
+
 # ─── CLI 入口 ─────────────────────────────────────────
 
 def main():
@@ -973,11 +1499,16 @@ def main():
 示例:
   %(prog)s                                  交互式部署
   %(prog)s -l                               列出所有服务
-  %(prog)s -s equities-core                 部署指定服务（显示操作菜单）
-  %(prog)s -s equities-core -a deploy       直接执行打包部署
-  %(prog)s -s equities-core -a restart      直接重启服务
-  %(prog)s -s equities-core -a verify       验证服务状态
-  %(prog)s -s equities-core -b develop -a deploy  切换分支后部署
+  %(prog)s -s metro-retro                   部署指定服务（显示操作菜单）
+  %(prog)s -s metro-retro -a deploy         直接执行打包部署
+  %(prog)s -s metro-retro -a restart        直接重启服务
+  %(prog)s -s metro-retro -a verify         验证服务状态
+  %(prog)s -s metro-retro -b develop -a deploy  切换分支后部署
+  %(prog)s -s metro-receipt --api '/xxx/query?no=1'   经构建机调用运行机接口（只读）
+  %(prog)s -f metro-retro                    只读检索 /opt 下的代码仓库与发布脚本
+  %(prog)s -f metro -d receipt               只在某个域目录里搜
+  %(prog)s -f /opt/receipt/metro-retro       列目录；给脚本路径则看内容（--tail 看末尾）
+  %(prog)s -f metro-retro -H test-nanjing-tools001   查南京地铁那台机
 
 通用操作: deploy/issue/start/stop/restart/verify
 
@@ -986,12 +1517,18 @@ def main():
     "script_name": "脚本相对路径",
     "script_path": "/opt/xxx",
     "code_path": "/opt/xxx/code",
-    "branch": "develop",
+    "branch": "stable",
     "label": "中文名"
   }
         """,
     )
     parser.add_argument("-l", "--list", action="store_true", help="仅列出服务列表")
+    parser.add_argument("-f", "--find", metavar="关键词或/opt路径",
+                        help="只读检索目标机 /opt：关键词→代码仓库+发布脚本；/opt/... 路径→列目录或看脚本内容")
+    parser.add_argument("-d", "--domain", metavar="receipt",
+                        help=f"配合 -f 把检索范围缩到 /opt/<域目录>（如 receipt/little/manage/front/spi-getcode/nantong）")
+    parser.add_argument("--tail", action="store_true",
+                        help="配合 -f <路径>：看文件末尾 60 行而不是开头（reflog 这类追加型文件）")
     parser.add_argument("-s", "--service", help="指定要部署的服务名称")
     parser.add_argument("-a", "--action", help="指定操作（注册服务可用，如 deploy/issue/restart/stop/start/verify）")
     parser.add_argument("-b", "--branch", help="部署前切换到指定 git 分支")
@@ -1000,6 +1537,21 @@ def main():
     parser.add_argument("--jump-host", default=JUMP_HOST, help=f"跳板机地址 (默认 {JUMP_HOST})")
     parser.add_argument("--jump-port", type=int, default=JUMP_PORT, help=f"跳板机端口 (默认 {JUMP_PORT})")
     parser.add_argument("--timeout", type=int, default=600, help="部署命令超时秒数 (默认 600)")
+    parser.add_argument(
+        "--readonly",
+        metavar="CMD",
+        help="在目标机执行只读排查命令，不执行任何部署动作（白名单: " + "/".join(READONLY_CMDS) + "，git 限只读子命令）",
+    )
+    parser.add_argument("--api", metavar="PATH",
+                        help="经构建机 curl 调用运行机接口（不执行任何部署动作），如 --api '/xxx/query?no=1'")
+    parser.add_argument("--api-method",
+                        help="--api 的请求方法，默认 GET（带请求体时 POST）；可选 " + "/".join(API_METHODS))
+    parser.add_argument("--api-header", action="append", metavar="'Name: value'", help="--api 请求头，可重复")
+    parser.add_argument("--api-body", help="--api 内联请求体（受 pty 单行限制，约 2.5KB 以内）")
+    parser.add_argument("--api-body-file", help="--api 请求体（读本地文件）")
+    parser.add_argument("--api-base", help="--api 接口根地址，覆盖服务配置里的 api_base")
+    parser.add_argument("--api-timeout", type=int, default=20, help="--api 的 curl 超时秒数 (默认 20)")
+    parser.add_argument("--api-out", help="把 --api 的原始响应体写到本地文件（中文/二进制不经过控制台编码）")
 
     args = parser.parse_args()
 
@@ -1012,7 +1564,7 @@ def main():
 """)
 
     # -l 不带 -s 时：仅列出本地已注册的服务，不连接跳板机
-    if args.list and not args.service:
+    if args.list and not args.service and not args.find:
         print(f"{color('═══ 服务列表 ═══', Colors.BOLD)}\n")
         if not SERVICE_REGISTRY:
             print("  (无)\n")
@@ -1027,6 +1579,19 @@ def main():
 
     config = load_config()
 
+    # 服务可在 deploy_config.json 里指定 target_host/target_user（南京地铁走 test-nanjing-tools001），
+    # 优先级：服务配置 > 命令行 -H/-u > 全局默认
+    target_host = args.host
+    target_user = args.user
+    if args.service:
+        svc_cfg = SERVICE_REGISTRY.get(args.service)
+        if svc_cfg and svc_cfg.get("target_host"):
+            target_host = svc_cfg["target_host"]
+        if svc_cfg and svc_cfg.get("target_user"):
+            target_user = svc_cfg["target_user"]
+        if target_host != args.host:
+            log_info(f"服务 {args.service} 指定目标机 {target_host}")
+
     if not JUMP_PASS:
         log_err("缺少跳板机凭据：请 cp deploy_config.example.json deploy_config.json 并填入 jump.password")
         return 1
@@ -1036,15 +1601,15 @@ def main():
         jump_port=args.jump_port,
         jump_user=JUMP_USER,
         jump_pass=JUMP_PASS,
-        target_host=args.host,
-        target_user=args.user,
+        target_host=target_host,
+        target_user=target_user,
     )
 
     try:
         session.connect()
 
         # 通过 JumpServer 菜单连接到目标
-        log_info(f"通过 JumpServer 连接目标 {args.host} ...")
+        log_info(f"通过 JumpServer 连接目标 {target_host} ...")
         if not session.connect_target():
             log_err("无法通过 JumpServer 连接到目标服务器")
             return 1
@@ -1055,10 +1620,34 @@ def main():
             log_ok("目标服务器就绪")
         else:
             log_warn("命令执行验证失败，可能连接不稳定")
-            if not args.list:
+            if not args.list and not args.readonly and not args.api:
                 cont = input("  是否继续? (y/n): ").strip().lower()
                 if cont != "y":
                     return 1
+
+        if args.find:
+            if args.find.startswith('/'):
+                return probe_show_path(session, args.find, args.tail)
+            return probe_target(session, args.find, args.domain)
+
+        if args.readonly:
+            allowed, why = check_readonly(args.readonly)
+            if not allowed:
+                log_err(f"拒绝执行只读命令: {why}")
+                return 1
+            log_info(f"只读排查: {args.readonly}")
+            _, out = session.exec_on_target(args.readonly, show_output=False, timeout=args.timeout)
+            print(out)
+            return 0
+
+        if args.api:
+            svc_cfg = None
+            if args.service:
+                svc_cfg = SERVICE_REGISTRY.get(args.service)
+                if svc_cfg is None:
+                    log_err(f"未注册的服务: {args.service}（./deploy.sh -l 看列表）")
+                    return 1
+            return run_api(session, svc_cfg, args)
 
         # 显示已注册服务
         if SERVICE_REGISTRY:

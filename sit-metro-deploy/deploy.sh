@@ -6,4 +6,4 @@
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd -W)" || SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 export MSYS_NO_PATHCONV=1
 export MSYS2_ARG_CONV_EXCL='*'
-python "$SCRIPT_DIR/deploy_jumpserver.py" "$@"
+python "$SCRIPT_DIR/deploy.py" "$@"
