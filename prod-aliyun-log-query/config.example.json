@@ -1,0 +1,10 @@
+{
+  "env": "prod",
+  "account": "openapi@<prod-account>.onaliyun.com",
+  "endpoint": "cn-hangzhou-finance.log.aliyuncs.com",
+  "accessKeyId": "<your-prod-access-key-id>",
+  "access_key": "<your-prod-access-key-secret>",
+  "default_from": "-1h",
+  "default_line": 100,
+  "note": "生产应用日志(华东1金融云): project=ecard, logstore 按业务域拆分, topic=<服务名>"
+}

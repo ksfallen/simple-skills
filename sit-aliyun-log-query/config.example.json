@@ -1,0 +1,10 @@
+{
+  "env": "sit",
+  "account": "openapi@<sit-account>.onaliyun.com",
+  "endpoint": "cn-hangzhou.log.aliyuncs.com",
+  "accessKeyId": "<your-sit-access-key-id>",
+  "access_key": "<your-sit-access-key-secret>",
+  "default_from": "-1h",
+  "default_line": 100,
+  "note": "SIT 应用日志: project=sityun-logs logstore=qrcode topic=<服务名>"
+}

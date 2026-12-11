@@ -158,10 +158,10 @@ deploy / issue / start / stop / restart / verify
 - citytsm-module-system (云枢系统管理) [stable]
 - citytsm-tcapp-gateway (小程序网关) [develop]
 - physical-card-app (实体卡应用) [develop] — 同步到 sityun124 + sityun208，端口 8065（同名仓库还有 `physical-card-app-finance` 一份 checkout，端口 8165，分支 stable）
-- physical-card-message (实体卡消息) [stable-message] — 同步到 sityun124 + sityun206，端口 8195
-- physical-card (实体卡核心) [stable-card] — 同步到 sityun124 + sityun207，端口 8196
+- physical-card-message (实体卡消息) [develop] — 同步到 sityun124 + sityun206，端口 8195
+- physical-card (实体卡核心) [develop] — 同步到 sityun124 + sityun207，端口 8196
 
-> `physical-card-message` 与 `physical-card` 同属仓库 `physical_card_message`，但现网是**两份独立 checkout、各自跟自己的分支**（`stable-message` / `stable-card`），各出一个 maven 模块的 jar（`physical-message-core` / `physical-card-core`）。两者的 `code_path` 不能互换：消息那份在 `physical-card-message/code/`，核心那份嵌在 `physical-card-message/physical-card/code/`。
+> `physical-card-message` 与 `physical-card` 同属仓库 `physical_card_message`，但现网是**两份独立 checkout、各自切自己的分支**（2026-12-10 起均跟 `develop`，此前分别是 `stable-message` / `stable-card`），各出一个 maven 模块的 jar（`physical-message-core` / `physical-card-core`）。两者的 `code_path` 不能互换：消息那份在 `physical-card-message/code/`，核心那份嵌在 `physical-card-message/physical-card/code/`。
 
 ## 技术架构
 

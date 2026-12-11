@@ -10,7 +10,8 @@ version: 1.3.0
 
 > **环境：只查生产。** `config.json` 里是单一 endpoint（`cn-shanghai.log.aliyuncs.com`）配一套 AccessKey，`cities.*.project` 全是 `metro-*` 系列，没有 SIT 那套配置，脚本也没有 `--env` 开关——不要用它找测试环境数据。技能名的 `prod-` 前缀就是标明这件事。
 >
-> 要查测试环境：SIT 应用日志走 `aliyun-log-query --env sit`（project `sityun-logs`），SIT 数据库走 `sit-database-query`。仓库里目前没有地铁链路的 SIT 日志技能，需要的话新建 `sit-metro-log-query`，别拿本技能凑。
+> 要查测试环境：SIT 应用日志走独立技能 `sit-aliyun-log-query`（project `sityun-logs`），SIT 数据库走 `sit-database-query`。仓库里目前没有地铁链路的 SIT 日志技能，需要的话新建 `sit-metro-log-query`，别拿本技能凑。
+> 要查自有业务的生产日志：走 `prod-aliyun-log-query`（华东1金融云 project `ecard`），同样不在本技能这套里。
 
 ## 文件位置
 
