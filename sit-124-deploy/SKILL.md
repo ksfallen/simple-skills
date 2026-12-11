@@ -59,6 +59,16 @@ deploy / issue / start / stop / restart / verify
 
 默认操作是 deploy。
 
+## 合并本地分支到 develop 部署后，切回原分支
+
+「把这个分支合到 develop 部署一轮」是一条链，收尾必须回到原分支：特性分支提交 → `git merge --no-ff` 进 develop → 推 `origin`（SIT 从 `origin/develop` 构建，只合不推等于没合）→ `./deploy.sh -s <服务> -a deploy` → **本地仓库 `git checkout` 回原来的特性分支**。
+
+- 动手前先 `git rev-parse --abbrev-ref HEAD` 记下原分支，收尾用记下的这个值，不凭印象。
+- `-b <分支>` 和配置里的 `branch` 只作用于服务器上 `code_path` 那份 checkout（工具在里面跑 `git fetch/checkout/pull`），**不碰本地仓库**——合并期间本地是停在 develop 上的，只能自己切回去。
+- 部署结果出来（含下一节的完成表）之后立刻切回；`deploy` 失败或被中断同样要切回，不留人在 develop 上。
+- 他在 IDEA 里并发编辑同一批文件，停在 develop 会让后续改动落错分支；工作区里未提交的改动会自己跟过去，**不要 stash、不要 restore、不要 clean**。
+- 收尾只允许 `git checkout <记下的分支>` 这一条本地 git 写操作，其它破坏性 git 动作仍受下面「安全约束」限制。
+
 ## 部署完成输出（必须给这张表）
 
 部署收尾时按下列五列逐行汇报每台**运行服务**的机器（只构建分发的 sityun124 不出行），缺一列就去取证，不要凭印象填：
